@@ -1,0 +1,30 @@
+# Dependencies & environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+
+# Build outputs
+.next/
+out/
+build/
+dist/
+*.tsbuildinfo
+next-env.d.ts
+
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+
+# IDE / OS / deploy
+.DS_Store
+.vercel
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*

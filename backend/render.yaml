@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: astra-backend
+    env: python
+    buildCommand: "pip install -r requirements.txt && (playwright install --with-deps chromium || echo '[BUILD] Playwright/Chromium install failed - HTTP browser fallback will be used at runtime.')"
+    startCommand: "uvicorn main:app --host 0.0.0.0 --port $PORT"
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.0
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: NVIDIA_API_KEY_1
+        sync: false
+      - key: NVIDIA_API_KEY_2
+        sync: false
+      - key: NVIDIA_API_KEY_3
+        sync: false
+      - key: NVIDIA_API_KEY_PRIMARY
+        sync: false
+      - key: NVIDIA_API_KEY_SECONDARY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: openrouter2
+        sync: false
+      - key: openrouter3
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false

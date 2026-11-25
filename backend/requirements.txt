@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+httpx
+python-multipart
+pydantic
+supabase
+python-dotenv
+beautifulsoup4
+PyPDF2
+python-docx
+playwright

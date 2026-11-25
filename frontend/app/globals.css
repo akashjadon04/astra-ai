@@ -1,0 +1,333 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   ASTRA AI — CLAUDE / CHATGPT AESTHETIC
+   ============================================================================ */
+
+/* --------------------------------------------------------------------------
+   DARK THEME (default)
+   -------------------------------------------------------------------------- */
+:root,
+[data-theme="dark"] {
+  /* Backgrounds */
+  --bg-primary:     #212121; /* Main chat area */
+  --bg-secondary:   #171717; /* Sidebar */
+  --bg-tertiary:    #2F2F2F; /* User bubbles, input box */
+  --bg-glass:       rgba(33, 33, 33, 0.85);
+  --bg-glass-light: rgba(255, 255, 255, 0.05);
+  --bg-card:        rgba(255, 255, 255, 0.03);
+
+  /* Text */
+  --text-primary:   #ECECEC;
+  --text-secondary: #B4B4B4;
+  --text-muted:     #888888;
+  --text-faint:     rgba(236, 236, 236, 0.15);
+
+  /* Borders */
+  --border:         #3A3A3A;
+  --border-strong:  #4A4A4A;
+  --border-gold:    #3A3A3A; /* overridden to neutral */
+
+  /* Neutral accent replacing gold */
+  --gold:           #FFFFFF;
+  --gold-dim:       rgba(255, 255, 255, 0.08);
+  --gold-med:       rgba(255, 255, 255, 0.15);
+  --gold-glow:      rgba(255, 255, 255, 0.25);
+
+  /* Typography */
+  --font-display:   'Inter', system-ui, sans-serif;
+  --font-sans:      'Inter', system-ui, sans-serif;
+  --font-mono:      'JetBrains Mono', 'Fira Code', monospace;
+
+  /* Sidebar */
+  --sidebar-bg:     #171717;
+  --sidebar-width:  260px;
+}
+
+/* --------------------------------------------------------------------------
+   LIGHT THEME
+   -------------------------------------------------------------------------- */
+[data-theme="light"] {
+  /* Backgrounds */
+  --bg-primary:     #FFFFFF;
+  --bg-secondary:   #F9F9F9;
+  --bg-tertiary:    #F0F0F0;
+  --bg-glass:       rgba(255, 255, 255, 0.90);
+  --bg-glass-light: rgba(0, 0, 0, 0.03);
+  --bg-card:        rgba(0, 0, 0, 0.02);
+
+  /* Text */
+  --text-primary:   #0D0D0D;
+  --text-secondary: #555555;
+  --text-muted:     #888888;
+  --text-faint:     rgba(0, 0, 0, 0.15);
+
+  /* Borders */
+  --border:         #E5E5E5;
+  --border-strong:  #CCCCCC;
+  --border-gold:    #E5E5E5;
+
+  /* Accent */
+  --gold:           #000000;
+  --gold-dim:       rgba(0, 0, 0, 0.05);
+  --gold-med:       rgba(0, 0, 0, 0.10);
+  --gold-glow:      rgba(0, 0, 0, 0.15);
+
+  /* Sidebar */
+  --sidebar-bg:     #F9F9F9;
+}
+
+/* --------------------------------------------------------------------------
+   RESET & BASE
+   -------------------------------------------------------------------------- */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  line-height: 1.5;
+  font-size: 15px; /* Claude-like base size */
+  transition: background 0.3s ease, color 0.3s ease;
+}
+
+/* --------------------------------------------------------------------------
+   SCROLLBAR HIDE
+   -------------------------------------------------------------------------- */
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+
+/* Custom thin scrollbar */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
+}
+
+/* --------------------------------------------------------------------------
+   MARKDOWN / PROSE STYLES
+   -------------------------------------------------------------------------- */
+.prose-astra {
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.6;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.prose-astra h1,
+.prose-astra h2,
+.prose-astra h3,
+.prose-astra h4 {
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+  margin: 1.2em 0 0.5em;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.prose-astra h1 { font-size: 1.5em; }
+.prose-astra h2 { font-size: 1.25em; }
+.prose-astra h3 { font-size: 1.1em; }
+
+.prose-astra p {
+  margin: 0.85em 0;
+}
+
+.prose-astra strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.prose-astra em {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
+.prose-astra a {
+  color: #ECECEC;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.prose-astra ul,
+.prose-astra ol {
+  padding-left: 1.5em;
+  margin: 0.85em 0;
+}
+
+.prose-astra li {
+  margin: 0.4em 0;
+}
+
+.prose-astra ul li::marker {
+  color: var(--text-secondary);
+}
+
+.prose-astra ol li::marker {
+  color: var(--text-secondary);
+}
+
+.prose-astra blockquote {
+  border-left: 3px solid var(--border-strong);
+  padding-left: 1em;
+  margin: 1em 0;
+  color: var(--text-secondary);
+}
+
+.prose-astra hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.5em 0;
+}
+
+.prose-astra table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+  margin: 1em 0;
+}
+
+.prose-astra th {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-weight: 600;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.prose-astra td {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  vertical-align: top;
+}
+
+/* Inline code */
+.prose-astra code:not(pre code) {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  padding: 0.2em 0.4em;
+  border-radius: 4px;
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+/* Code blocks */
+.prose-astra pre {
+  margin: 1em 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #171717 !important;
+}
+
+.prose-astra pre code {
+  font-family: var(--font-mono) !important;
+  font-size: 13px !important;
+  line-height: 1.6 !important;
+  display: block;
+  padding: 1.2em;
+  overflow-x: auto;
+}
+
+/* --------------------------------------------------------------------------
+   FOCUS RING OVERRIDE
+   -------------------------------------------------------------------------- */
+:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+textarea:focus {
+  outline: none;
+}
+
+/* --------------------------------------------------------------------------
+   BUTTON BASE
+   -------------------------------------------------------------------------- */
+button {
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+/* --------------------------------------------------------------------------
+   SELECTION COLOR
+   -------------------------------------------------------------------------- */
+::selection {
+  background: rgba(255, 255, 255, 0.2);
+  color: var(--text-primary);
+}
+
+/* --------------------------------------------------------------------------
+   ANIMATIONS
+   -------------------------------------------------------------------------- */
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.animate-fade-in {
+  animation: fade-in 0.3s ease forwards;
+}
+
+@keyframes spin-slow {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+.animate-spin-slow {
+  animation: spin-slow 12s linear infinite;
+}
+
+/* --------------------------------------------------------------------------
+   GLASSMORPHISM / DOCK (SIMPLIFIED)
+   -------------------------------------------------------------------------- */
+.glass-card {
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+@media (max-width: 768px) {
+  .astra-scroll { padding: 12px !important; }
+  .prose-astra { font-size: 14px; }
+  .astra-input { font-size: 14px; padding: 10px; }
+}
+
+
+/* Vibrant Terminal */
+.agent-terminal { background: #050505 !important; border: 1px solid rgba(0, 255, 255, 0.2) !important; }
+.agent-terminal-output { color: #00FFFF !important; text-shadow: 0 0 5px rgba(0,255,255,0.4); }
