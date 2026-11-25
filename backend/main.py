@@ -37,7 +37,8 @@ import os
 import uuid
 import time
 import sys
-sys.stdout.reconfigure(encoding='utf-8')
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 # [FIX] Windows' default asyncio event loop (SelectorEventLoop) can't spawn
 # subprocesses at all — needed by the Playwright sandbox browser to launch
 # Chromium, which otherwise fails with NotImplementedError. Linux (Render,
@@ -47,18 +48,23 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 import re
 import hashlib
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict, deque, OrderedDict
 from typing import AsyncGenerator, Any, Dict, List, Optional, Tuple
 from enum import Enum
 
 # ── Optional heavy parsers — graceful degradation if not installed ─────────────
 try:
-    import PyPDF2
+    from pypdf import PdfReader as _PdfReader
     _PYPDF2_AVAILABLE = True
 except ImportError:
-    _PYPDF2_AVAILABLE = False
-    PyPDF2 = None  # type: ignore
+    try:
+        from PyPDF2 import PdfReader as _PdfReader  # type: ignore
+        _PYPDF2_AVAILABLE = True
+    except ImportError:
+        _PYPDF2_AVAILABLE = False
+        _PdfReader = None  # type: ignore
 
 try:
     import docx as python_docx
@@ -337,7 +343,7 @@ class RequestDeduplicator:
         async with cls._lock:
             if key in cls._pending:
                 return True, key, cls._pending[key]
-            fut = asyncio.get_event_loop().create_future()
+            fut = asyncio.get_running_loop().create_future()
             cls._pending[key] = fut
             return False, key, None
 
@@ -662,30 +668,44 @@ def get_provider_key(provider: str, model_id: str, attempt: int = 0) -> str:
 # SECTION 8: AUTHENTICATION
 # ==============================================================================
 security = HTTPBearer()
+_AUTH_CACHE: OrderedDict = OrderedDict()
+_AUTH_CACHE_TTL_SEC = 900.0
+_AUTH_CACHE_MAX = 500
+_AUTH_CACHE_LOCK = asyncio.Lock()
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: SupabaseClient = Depends(get_supabase)
 ) -> dict:
     token = credentials.credentials
-    # Fast in-memory cache check to avoid Supabase API call on every request
-    cached_user = await SemanticCache.get("auth", token, False)
-    if cached_user:
-        return json.loads(cached_user)
-        
+    now_m = time.monotonic()
+    async with _AUTH_CACHE_LOCK:
+        cached = _AUTH_CACHE.get(token)
+        if cached:
+            user_data, exp = cached
+            if now_m < exp:
+                _AUTH_CACHE.move_to_end(token)
+                return user_data
+            _AUTH_CACHE.pop(token, None)
+
     try:
-        # Validate JWT online via Supabase (ensures it's not revoked)
-        res = db.auth.get_user(token)
+        # Validate JWT online via Supabase off the event loop (ensures it's not revoked)
+        res = await asyncio.to_thread(db.auth.get_user, token)
         if not res or not res.user:
             raise HTTPException(status_code=401, detail="Invalid or expired token")
-            
+
         user_data = {
             "id": res.user.id,
             "email": res.user.email,
         }
-        # Cache for 15 minutes
-        await SemanticCache.set("auth", token, False, json.dumps(user_data))
+        async with _AUTH_CACHE_LOCK:
+            _AUTH_CACHE[token] = (user_data, now_m + _AUTH_CACHE_TTL_SEC)
+            _AUTH_CACHE.move_to_end(token)
+            if len(_AUTH_CACHE) > _AUTH_CACHE_MAX:
+                _AUTH_CACHE.popitem(last=False)
         return user_data
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning(f"[AUTH] Unauthorized request: {e}")
         raise HTTPException(
@@ -697,10 +717,8 @@ async def get_current_user(
 class TokenLimitManager:
     @classmethod
     async def enforce_limits(cls, email: str, requested_tokens: int = 4000):
-        if email == "guest": return
-        if email == "mk074377@gmail.com": return
-
-        from datetime import datetime, timedelta
+        if email in ("guest", "mk074377@gmail.com"):
+            return
 
         headers = {
             "apikey": SUPABASE_KEY,
@@ -708,11 +726,21 @@ class TokenLimitManager:
             "Content-Type": "application/json"
         }
 
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         d7_ago = (now - timedelta(days=7)).isoformat()
 
         try:
             client = await NetworkManager.get_client()
+            tier_res = await client.get(
+                f"{SUPABASE_URL}/rest/v1/zyrova_users?email=eq.{urllib.parse.quote(email)}&select=tier",
+                headers=headers,
+                timeout=5.0,
+            )
+            if tier_res.status_code == 200 and tier_res.json():
+                tier = (tier_res.json()[0].get("tier") or "free").lower()
+                if tier != "free":
+                    return
+
             res = await client.get(
                 f"{SUPABASE_URL}/rest/v1/zyrova_token_usage?email=eq.{urllib.parse.quote(email)}&created_at=gte.{d7_ago}&select=tokens,created_at",
                 headers=headers,
@@ -742,16 +770,18 @@ class TokenLimitManager:
                     raise HTTPException(status_code=402, detail="Daily token limit (5000) exceeded. Please wait or upgrade to Astra Pro.")
                 if d7_used + requested_tokens > 30000:
                     raise HTTPException(status_code=402, detail="Weekly token limit (30000) exceeded. Please wait or upgrade to Astra Pro.")
+        except HTTPException:
+            raise
         except httpx.RequestError as e:
             logger.error(f"[DB] Error fetching token limits for enforcement: {e}")
 
     @classmethod
     def record_usage(cls, email: str, tokens: int, mode: str = "flash"):
-        if email == "guest" or tokens <= 0: return
-        if email == "mk074377@gmail.com": return
-        
+        if email in ("guest", "mk074377@gmail.com") or tokens <= 0:
+            return
+
         final_tokens = tokens
-        
+
         # Fire-and-forget Supabase update
         def _update_db():
             try:
@@ -778,7 +808,11 @@ class TokenLimitManager:
                     sync_client.post(
                         f"{SUPABASE_URL}/rest/v1/zyrova_token_usage",
                         headers=headers,
-                        json={"email": email, "tokens": final_tokens, "created_at": datetime.utcnow().isoformat()},
+                        json={
+                            "email": email,
+                            "tokens": final_tokens,
+                            "created_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                        },
                     )
             except Exception as e:
                 logger.error(f"[DB] Error updating Supabase tokens: {e}")
@@ -1293,6 +1327,19 @@ class WebTools:
         return results
 
     @staticmethod
+    def _parse_bing_rss(xml_text: str, max_results: int) -> List[str]:
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(xml_text)
+        results = []
+        for item in root.findall("./channel/item")[:max_results]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            desc = BeautifulSoup(item.findtext("description") or "", "html.parser").get_text(" ", strip=True)
+            if title or desc:
+                results.append(f"• {title}\n  {desc}\n  Source: {link}")
+        return results
+
+    @staticmethod
     async def search_duckduckgo(query: str, max_results: int = 6) -> str:
         logger.info(f"[TOOL][WEB] Search: '{query[:60]}'")
         headers = {
@@ -1304,6 +1351,7 @@ class WebTools:
         }
         attempts = [
             ("GET",  "https://lite.duckduckgo.com/lite/", {"params": {"q": query}}, WebTools._parse_ddg_lite),
+            ("GET",  "https://www.bing.com/search",       {"params": {"q": query, "format": "rss"}}, WebTools._parse_bing_rss),
             ("POST", "https://lite.duckduckgo.com/lite/", {"data":   {"q": query}}, WebTools._parse_ddg_lite),
             ("POST", "https://html.duckduckgo.com/html/", {"data":   {"q": query}}, WebTools._parse_ddg_html),
         ]
@@ -1596,29 +1644,52 @@ class WebTools:
     # raises — it caches the failure once and returns a plain error string
     # from then on, so a missing browser never takes down anything else.
     _browser_instance = None
+    _playwright_instance = None
+    _browser_loop = None
     _browser_lock: Optional[asyncio.Lock] = None
     _browser_unavailable_reason: Optional[str] = None
+
+    @staticmethod
+    async def close_sandbox_browser():
+        cur_loop = asyncio.get_running_loop()
+        if WebTools._browser_loop is not None and WebTools._browser_loop is not cur_loop:
+            return
+        if WebTools._browser_instance is not None:
+            try:
+                await WebTools._browser_instance.close()
+            except Exception:
+                pass
+            WebTools._browser_instance = None
+        if WebTools._playwright_instance is not None:
+            try:
+                await WebTools._playwright_instance.stop()
+            except Exception:
+                pass
+            WebTools._playwright_instance = None
+        WebTools._browser_loop = None
 
     @staticmethod
     async def _get_sandbox_browser():
         if WebTools._browser_unavailable_reason is not None:
             return None
-        if WebTools._browser_instance is not None:
+        cur_loop = asyncio.get_running_loop()
+        if WebTools._browser_instance is not None and WebTools._browser_loop is cur_loop:
             return WebTools._browser_instance
         if WebTools._browser_lock is None:
             WebTools._browser_lock = asyncio.Lock()
         async with WebTools._browser_lock:
-            if WebTools._browser_instance is not None:
+            if WebTools._browser_instance is not None and WebTools._browser_loop is cur_loop:
                 return WebTools._browser_instance
             if WebTools._browser_unavailable_reason is not None:
                 return None
             try:
                 from playwright.async_api import async_playwright
-                playwright = await async_playwright().start()
-                WebTools._browser_instance = await playwright.chromium.launch(
+                WebTools._playwright_instance = await async_playwright().start()
+                WebTools._browser_instance = await WebTools._playwright_instance.chromium.launch(
                     headless=True,
                     args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
                 )
+                WebTools._browser_loop = cur_loop
                 logger.info("[SANDBOX-BROWSER] Chromium launched and ready.")
             except Exception as e:
                 WebTools._browser_unavailable_reason = f"{type(e).__name__}: {e}"
@@ -1986,10 +2057,10 @@ _DOCX_TEXT_CAP = 20_000
 
 
 def _parse_pdf_bytes(raw: bytes) -> str:
-    if not _PYPDF2_AVAILABLE:
-        return "[PDF parsing unavailable — install PyPDF2]"
+    if not _PYPDF2_AVAILABLE or _PdfReader is None:
+        return "[PDF parsing unavailable — install pypdf]"
     try:
-        reader = PyPDF2.PdfReader(io.BytesIO(raw))
+        reader = _PdfReader(io.BytesIO(raw))
         parts  = []
         for page in reader.pages:
             text = page.extract_text() or ""
@@ -2072,7 +2143,7 @@ async def inject_attachment_context(messages_ctx: list, attachments: Optional[Li
             or "msword" in att_type
             or name.lower().endswith((".docx", ".doc"))
         ):
-            docx_text = _parse_docx_bytes(raw)
+            docx_text = await asyncio.to_thread(_parse_docx_bytes, raw)
             if docx_text:
                 extra_text_parts.append(f"[ATTACHED DOCUMENT: {name}]\n{docx_text}")
                 logger.info(f"[INJECT] DOCX parsed: {name} ({len(docx_text)} chars)")
@@ -2921,7 +2992,7 @@ class CanvasEngine:
             "max_tokens":  1024,
             "stream":      False,
         }
-        if provider == "GROQ" and "gpt-oss" in model_id:
+        if provider == "GROQ":
             payload["tool_choice"] = "none"
         # [FIX-6] Sanitize for non-vision models
         payload["messages"] = _flatten_for_non_vision(payload["messages"], model_id)
@@ -2932,7 +3003,7 @@ class CanvasEngine:
                 headers=Vault.headers(api_key, provider),
                 json=payload,
             )
-            res = await _send_request(client, req, provider, timeout=12.0, stream=False)
+            res = await _send_request(client, req, provider, timeout=15.0, stream=False)
             if res.status_code == 200:
                 msg = res.json()["choices"][0].get("message", {})
                 content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
@@ -2960,9 +3031,9 @@ class CanvasEngine:
         ]
         yield f'data: {json.dumps({"agentSteps": agent_steps})}\n\n'
 
-        # ── Node 1 (Qwen 3.8 on Groq) + Node 2 (Nemotron 3.5 Super VL on NVIDIA) in parallel ──
+        # ── Node 1 (Qwen 3.8 on Groq) + Node 2 (Nemotron 3 Ultra on NVIDIA) in parallel ──
         logic_key = get_provider_key("GROQ", "qwen/qwen3.8-27b", 0)
-        ui_key = get_provider_key("NVIDIA", "nvidia/nemotron-3.5-super-vl-120b-a12b", 0)
+        ui_key = get_provider_key("NVIDIA", "nvidia/nemotron-3-ultra-550b-a55b", 0)
         logic_task = CanvasEngine._get_architecture(
             model_id="qwen/qwen3.8-27b",
             api_key=logic_key,
@@ -2978,7 +3049,7 @@ class CanvasEngine:
             label="Logic",
         )
         ui_task = CanvasEngine._get_architecture(
-            model_id="nvidia/nemotron-3.5-super-vl-120b-a12b",
+            model_id="nvidia/nemotron-3-ultra-550b-a55b",
             api_key=ui_key,
             endpoint=NVIDIA_ENDPOINT,
             provider="NVIDIA",
@@ -3143,6 +3214,7 @@ class CanvasEngine:
                         _in_think = False  # [FIX] some models emit <think>...</think> inline in "content"
                         _prefix_checked = False
                         _prefix_buf = ""
+                        _tail_buf = ""
                         _html_opened = False
 
                         def _open_fence_chunk():
@@ -3207,6 +3279,7 @@ class CanvasEngine:
                                     open_ev = _open_fence_chunk()
                                     if open_ev:
                                         yield open_ev
+                                    _tail_buf = (_tail_buf + code_piece)[-24:]
                                     if len(code_piece) > 200:
                                         chunk_size = 60
                                         for i in range(0, len(code_piece), chunk_size):
@@ -3229,8 +3302,9 @@ class CanvasEngine:
                                 open_ev = _open_fence_chunk()
                                 if open_ev:
                                     yield open_ev
+                                _tail_buf = (_tail_buf + rem)[-24:]
                                 yield f'data: {json.dumps({"token": rem, "artifact": True})}\n\n'
-                        if _html_opened:
+                        if _html_opened and not _tail_buf.rstrip().endswith("```"):
                             html_close = "\n```"
                             yield f'data: {json.dumps({"token": html_close, "artifact": True})}\n\n'
                         
@@ -3832,54 +3906,10 @@ async def stream_delegator(
 # ==============================================================================
 # SECTION 29: FASTAPI APP KERNEL
 # ==============================================================================
-app = FastAPI(
-    title="Astra OS v22.1 Titan Omega Prime Supreme+",
-    version="22.1.0",
-    description="Enterprise AI Backend — Zyrova Digital",
-)
+_BOOT_MONOTONIC = time.monotonic()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "https://astra-ai.com",
-        "https://astra-ai.vercel.app",
-        "https://astra-frontend-backup.vercel.app",
-        "https://astra-frontend-backup-o9d41ynsr-akashjadon04s-projects.vercel.app",
-    ],
-    allow_origin_regex=r"https://.*\.vercel\.app",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ==============================================================================
-# SECTION 30: IP-BASED RATE LIMITING (DDoS Shield)
-# 120 requests per minute per IP. Runs before auth — protects unauthenticated flood.
-# ==============================================================================
-IP_RATE_LIMITS: dict = defaultdict(list)
-
-@app.middleware("http")
-async def ip_rate_limit_middleware(request: Request, call_next):
-    # Honour X-Forwarded-For from Render/Vercel reverse proxies
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
-    now = time.time()
-    window = IP_RATE_LIMITS[ip]
-    # Slide 60-second window
-    IP_RATE_LIMITS[ip] = [t for t in window if now - t < 60]
-    if len(IP_RATE_LIMITS[ip]) >= 120:
-        logger.warning(f"[IP-SHIELD] 🚨 Rate limit hit: {ip} — {len(IP_RATE_LIMITS[ip])} req/min")
-        return JSONResponse(
-            status_code=429,
-            content={"detail": "Whoa there, speed racer! 🏎️ Too many requests from your network. Chill for a moment and try again."},
-        )
-    IP_RATE_LIMITS[ip].append(now)
-    return await call_next(request)
-
-@app.on_event("startup")
-async def startup_event():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     logger.info("🚀 Booting Astra OS v22.1 TITAN OMEGA PRIME SUPREME+...")
 
     async def keep_nvidia_warm():
@@ -3908,18 +3938,78 @@ async def startup_event():
                         logger.debug(f"[HEARTBEAT] {model_id} — NIM pool refreshed.")
                     except Exception as sub_e:
                         logger.debug(f"[HEARTBEAT] {model_id} ping suppressed: {type(sub_e).__name__}")
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.debug(f"[HEARTBEAT] Outer loop exception: {type(e).__name__}")
             await asyncio.sleep(180)
 
-    asyncio.create_task(keep_nvidia_warm())
+    heartbeat_task = asyncio.create_task(keep_nvidia_warm())
     logger.info("✅ Nvidia NIM Heartbeat task started (Nemotron Ultra + Nano).")
+    try:
+        yield
+    finally:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        if NetworkManager._client and not NetworkManager._client.is_closed:
+            await NetworkManager._client.aclose()
+        await WebTools.close_sandbox_browser()
+        logger.info("⛔ Astra OS v22.1 — graceful shutdown complete.")
 
-@app.on_event("shutdown")
-async def shutdown_event():
-    if NetworkManager._client and not NetworkManager._client.is_closed:
-        await NetworkManager._client.aclose()
-    logger.info("⛔ Astra OS v22.1 — graceful shutdown complete.")
+
+app = FastAPI(
+    title="Astra OS v22.1 Titan Omega Prime Supreme+",
+    version="22.1.0",
+    description="Enterprise AI Backend — Zyrova Digital",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://astra-ai.com",
+        "https://astra-ai.vercel.app",
+        "https://astra-frontend-backup.vercel.app",
+        "https://astra-frontend-backup-o9d41ynsr-akashjadon04s-projects.vercel.app",
+    ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ==============================================================================
+# SECTION 30: IP-BASED RATE LIMITING (DDoS Shield)
+# 120 requests per minute per IP. Runs before auth — protects unauthenticated flood.
+# ==============================================================================
+IP_RATE_LIMITS: dict = defaultdict(list)
+
+@app.middleware("http")
+async def ip_rate_limit_middleware(request: Request, call_next):
+    # Honour X-Forwarded-For from Render/Vercel/Railway/Fly reverse proxies
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
+    now = time.time()
+    window = [t for t in IP_RATE_LIMITS.get(ip, ()) if now - t < 60]
+    if len(window) >= 120:
+        IP_RATE_LIMITS[ip] = window
+        logger.warning(f"[IP-SHIELD] 🚨 Rate limit hit: {ip} — {len(window)} req/min")
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Whoa there, speed racer! 🏎️ Too many requests from your network. Chill for a moment and try again."},
+        )
+    window.append(now)
+    IP_RATE_LIMITS[ip] = window
+    if len(IP_RATE_LIMITS) > 5000:
+        stale = [k for k, ts in IP_RATE_LIMITS.items() if not ts or now - ts[-1] >= 60]
+        for k in stale:
+            IP_RATE_LIMITS.pop(k, None)
+    return await call_next(request)
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -3945,51 +4035,63 @@ async def transcribe_voice(
     audio: UploadFile = File(...),
     current_user: dict = Depends(get_current_user)
 ):
-    """
-    Receives an audio file (WebM/Ogg), encodes it to base64, and uses Gemini 1.5 Flash
-    to return a high-quality transcription, completely bypassing browser limitations.
-    """
-    if not GEMINI_API_KEY:
+    """Receives an audio clip and transcribes via Gemini Direct with Groq Whisper fallback."""
+    if not GEMINI_API_KEY and not GROQ_API_KEY:
         raise HTTPException(status_code=503, detail="Voice transcription is not configured on the server.")
-        
+
     try:
         audio_bytes = await audio.read()
+        if not audio_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
         mime_type = audio.content_type or "audio/webm"
-        b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
-        
-        payload = {
-            "contents": [{
-                "parts": [
-                    {"text": "Transcribe the following audio accurately. Reply with ONLY the transcription, no conversational filler or markdown."},
-                    {"inline_data": {"mime_type": mime_type, "data": b64_audio}}
-                ]
-            }],
-            "generationConfig": {"temperature": 0.0}
-        }
-        
-        resp = None
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        client = await NetworkManager.get_client()
+
+        if GEMINI_API_KEY:
+            b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+            payload = {
+                "contents": [{
+                    "parts": [
+                        {"text": "Transcribe the following audio accurately. Reply with ONLY the transcription, no conversational filler or markdown."},
+                        {"inline_data": {"mime_type": mime_type, "data": b64_audio}}
+                    ]
+                }],
+                "generationConfig": {"temperature": 0.0}
+            }
             for model_id in ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-flash-latest"):
+                try:
+                    resp = await client.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
+                        headers=Vault.gemini_headers(GEMINI_API_KEY),
+                        json=payload,
+                        timeout=30.0,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        transcript = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        return {"transcript": transcript}
+                    logger.warning(f"[VOICE] {model_id} returned {resp.status_code}: {resp.text[:160]}")
+                except Exception as ge:
+                    logger.warning(f"[VOICE] Gemini {model_id} exception: {ge}")
+
+        if GROQ_API_KEY:
+            try:
+                fname = audio.filename or "audio.webm"
                 resp = await client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
-                    headers=Vault.gemini_headers(GEMINI_API_KEY),
-                    json=payload,
+                    "https://api.groq.com/openai/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                    data={"model": "whisper-large-v3-turbo"},
+                    files={"file": (fname, audio_bytes, mime_type)},
+                    timeout=30.0,
                 )
                 if resp.status_code == 200:
-                    break
-                logger.warning(f"[VOICE] {model_id} returned {resp.status_code}: {resp.text[:160]}")
+                    return {"transcript": (resp.json().get("text") or "").strip()}
+                logger.warning(f"[VOICE] Groq whisper returned {resp.status_code}: {resp.text[:160]}")
+            except Exception as w_err:
+                logger.warning(f"[VOICE] Groq whisper exception: {w_err}")
 
-        if not resp or resp.status_code != 200:
-            logger.error(f"[VOICE] Transcription failed: {resp.text if resp else 'no response'}")
-            raise HTTPException(status_code=500, detail="Voice transcription engine failed.")
-            
-        data = resp.json()
-        try:
-            transcript = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            return {"transcript": transcript}
-        except (KeyError, IndexError):
-            return {"transcript": ""}
-            
+        raise HTTPException(status_code=500, detail="Voice transcription engine failed.")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[VOICE] Exception during transcription: {e}")
         raise HTTPException(status_code=500, detail="Error processing audio file.")
@@ -3997,13 +4099,21 @@ async def transcribe_voice(
 @app.get("/health")
 async def health():
     return {
-        "status":    "Astra OS v22.1 Titan Omega Prime Supreme+ — ONLINE",
-        "version":   "22.1.0-SUPREME-PLUS",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "rps":       round(RateLimitShield.get_rps(), 2),
-        "cache":     SemanticCache.stats(),
-        "circuits":  CircuitBreaker.get_status(),
-        "parsers":   {"pypdf2": _PYPDF2_AVAILABLE, "python_docx": _DOCX_AVAILABLE},
+        "status":         "Astra OS v22.1 Titan Omega Prime Supreme+ — ONLINE",
+        "version":        "22.1.0-SUPREME-PLUS",
+        "uptime_seconds": round(time.monotonic() - _BOOT_MONOTONIC, 1),
+        "timestamp":      datetime.now(timezone.utc).isoformat(),
+        "rps":            round(RateLimitShield.get_rps(), 2),
+        "cache":          SemanticCache.stats(),
+        "circuits":       CircuitBreaker.get_status(),
+        "parsers":        {"pypdf2": _PYPDF2_AVAILABLE, "python_docx": _DOCX_AVAILABLE},
+        "providers": {
+            "supabase":   bool(SUPABASE_URL and SUPABASE_KEY),
+            "groq":       bool(GROQ_API_KEY),
+            "gemini":     bool(GEMINI_API_KEY),
+            "nvidia":     bool(NVIDIA_API_KEY_1 or NVIDIA_API_KEY_2),
+            "openrouter": bool(OPENROUTER_KEY_1 or OPENROUTER_KEY_2 or OPENROUTER_KEY_3),
+        },
     }
 
 USER_RATE_LIMITS = defaultdict(list)
@@ -4232,21 +4342,26 @@ async def get_user_tokens(
             if db_tokens is not None:
                 tokens_left = db_tokens
                 
-        # Fetch usage history from zyrova_token_usage
+        # Fetch usage history from zyrova_token_usage asynchronously
         used_today = 0
         used_h5 = 0
         used_d7 = 0
         try:
-            seven_days_ago = (datetime.utcnow() - timedelta(days=7)).isoformat()
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            seven_days_ago = (now - timedelta(days=7)).isoformat()
             headers = {
                 "apikey": SUPABASE_KEY,
                 "Authorization": f"Bearer {SUPABASE_KEY}",
                 "Content-Type": "application/json"
             }
-            res_usage = httpx.get(f"{SUPABASE_URL}/rest/v1/zyrova_token_usage?email=eq.{user_email}&created_at=gte.{seven_days_ago}&select=tokens,created_at", headers=headers, timeout=5.0)
+            client = await NetworkManager.get_client()
+            res_usage = await client.get(
+                f"{SUPABASE_URL}/rest/v1/zyrova_token_usage?email=eq.{urllib.parse.quote(user_email)}&created_at=gte.{seven_days_ago}&select=tokens,created_at",
+                headers=headers,
+                timeout=5.0,
+            )
             if res_usage.status_code == 200:
                 rows = res_usage.json()
-                now = datetime.utcnow()
                 for row in rows:
                     try:
                         # Extract just the YYYY-MM-DDTHH:MM:SS part for safe, naive parsing
@@ -4259,7 +4374,7 @@ async def get_user_tokens(
                             used_today += tk
                         if now - dt <= timedelta(hours=5):
                             used_h5 += tk
-                    except Exception as parse_e:
+                    except Exception:
                         pass
         except Exception as e2:
             logger.error(f"[DB] Usage fetch error: {e2}")
@@ -4373,6 +4488,8 @@ async def get_chat_messages(
             .execute()
         )
         return {"messages": res.data or []}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[DB] get_chat_messages: {e}")
         return {"messages": []}
@@ -4414,6 +4531,8 @@ async def save_message(
             TokenLimitManager.record_usage(user_email, tokens_used, engine)
 
         return {"ok": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[DB] save_message: {e}")
         return {"ok": False, "error": str(e)}
@@ -4431,6 +4550,8 @@ async def delete_chat(
 
         db.table("zyrova_chats").delete().eq("id", chat_id).execute()
         return {"ok": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"[DB] delete_chat: {e}")
         return {"ok": False, "error": str(e)}
