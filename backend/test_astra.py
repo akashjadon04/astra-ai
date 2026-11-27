@@ -53,6 +53,7 @@ def test_health_models_and_observability_endpoints():
         body = r_health.json()
         assert "ONLINE" in body["status"]
         assert "uptime_seconds" in body
+        assert body["runtime"] in ("vercel-serverless", "asgi-persistent")
         assert body["providers"]["supabase"] is True
 
         r_models = client.get("/v1/models")
@@ -237,5 +238,21 @@ async def test_live_tools_engines_and_chat_completions():
             assert any("data: [DONE]" in ln for ln in raw_lines)
 
     await main.WebTools.close_sandbox_browser()
-    if main.NetworkManager._client and not main.NetworkManager._client.is_closed:
-        await main.NetworkManager._client.aclose()
+    await main.NetworkManager.close_client()
+
+
+def test_serverless_multi_loop_safety():
+    import asyncio
+
+    async def _exercise_loop(tag: str):
+        await main.SemanticCache.set("flash", f"loop-{tag}", False, f"val-{tag}")
+        val = await main.SemanticCache.get("flash", f"loop-{tag}", False)
+        assert val == f"val-{tag}"
+        await main.ModelPerformanceTracker.record("qwen/qwen3.8-27b", "success", 123.0)
+        assert await main.CircuitBreaker.can_proceed("qwen/qwen3.8-27b") is True
+        client = await main.NetworkManager.get_client()
+        assert client is not None and not client.is_closed
+        await main.NetworkManager.close_client()
+
+    asyncio.run(_exercise_loop("one"))
+    asyncio.run(_exercise_loop("two"))

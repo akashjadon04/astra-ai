@@ -14,7 +14,7 @@ RUN pip install --upgrade pip && \
 
 # Optional headless Chromium for Playwright browse tool; falls back cleanly to httpx+BS4 if omitted
 ARG INSTALL_PLAYWRIGHT_BROWSER=0
-RUN if [ "$INSTALL_PLAYWRIGHT_BROWSER" = "1" ]; then playwright install --with-deps chromium; fi
+RUN if [ "$INSTALL_PLAYWRIGHT_BROWSER" = "1" ]; then pip install playwright && playwright install --with-deps chromium; fi
 
 COPY main.py astra_metrics.py ./
 

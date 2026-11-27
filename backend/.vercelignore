@@ -1,0 +1,15 @@
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+.env
+.env.*
+astra_tokens.db
+test_*.py
+Dockerfile
+.dockerignore
+Procfile
+render.yaml
+supabase_migration.sql
+astra_metrics.py
+requirements-full.txt

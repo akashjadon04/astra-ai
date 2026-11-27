@@ -2,7 +2,7 @@ services:
   - type: web
     name: astra-backend
     env: python
-    buildCommand: "pip install -r requirements.txt && (playwright install --with-deps chromium || echo '[BUILD] Playwright/Chromium install failed - HTTP browser fallback will be used at runtime.')"
+    buildCommand: "pip install -r requirements-full.txt && (playwright install --with-deps chromium || echo '[BUILD] Playwright/Chromium install failed - HTTP browser fallback will be used at runtime.')"
     startCommand: "uvicorn main:app --host 0.0.0.0 --port $PORT"
     envVars:
       - key: PYTHON_VERSION

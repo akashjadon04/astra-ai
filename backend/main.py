@@ -145,6 +145,21 @@ if not logger.handlers:
 logger.info(f"[VAULT] PyPDF2 available: {_PYPDF2_AVAILABLE}")
 logger.info(f"[VAULT] python-docx available: {_DOCX_AVAILABLE}")
 
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+_LOCKS_BY_LOOP: Dict[Tuple[int, str], asyncio.Lock] = {}
+
+def _get_async_lock(name: str) -> asyncio.Lock:
+    """Return an asyncio.Lock bound cleanly to the current running event loop."""
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, name)
+    lock = _LOCKS_BY_LOOP.get(key)
+    if lock is None:
+        if len(_LOCKS_BY_LOOP) > 64:
+            _LOCKS_BY_LOOP.clear()
+        lock = asyncio.Lock()
+        _LOCKS_BY_LOOP[key] = lock
+    return lock
+
 # ==============================================================================
 # SECTION 2: MODEL PERFORMANCE TRACKER
 # ==============================================================================
@@ -153,11 +168,10 @@ class ModelPerformanceTracker:
         "success": 0, "fail": 0, "timeouts": 0,
         "total_latency_ms": 0, "last_used": None
     })
-    _lock = asyncio.Lock()
 
     @classmethod
     async def record(cls, model_id: str, outcome: str, latency_ms: float = 0):
-        async with cls._lock:
+        async with _get_async_lock("tracker"):
             s = cls._stats[model_id]
             s["last_used"] = datetime.now(timezone.utc).isoformat()
             s["total_latency_ms"] += latency_ms
@@ -237,11 +251,10 @@ class CircuitBreaker:
         "opened_at":  0.0,
         "probe_sent": False,
     })
-    _lock = asyncio.Lock()
 
     @classmethod
     async def can_proceed(cls, model_id: str) -> bool:
-        async with cls._lock:
+        async with _get_async_lock("circuit"):
             c = cls._circuits[model_id]
             if c["state"] == CircuitState.CLOSED:
                 return True
@@ -261,7 +274,7 @@ class CircuitBreaker:
 
     @classmethod
     async def record_success(cls, model_id: str):
-        async with cls._lock:
+        async with _get_async_lock("circuit"):
             c = cls._circuits[model_id]
             c["failures"] = 0
             if c["state"] != CircuitState.CLOSED:
@@ -271,7 +284,7 @@ class CircuitBreaker:
 
     @classmethod
     async def record_failure(cls, model_id: str):
-        async with cls._lock:
+        async with _get_async_lock("circuit"):
             c = cls._circuits[model_id]
             c["failures"] += 1
             if c["state"] == CircuitState.HALF_OPEN or c["failures"] >= cls.FAILURE_THRESHOLD:
@@ -292,7 +305,6 @@ class CircuitBreaker:
 class SemanticCache:
     _MAX   = 500
     _store: OrderedDict = OrderedDict()
-    _lock  = asyncio.Lock()
 
     @classmethod
     def _make_key(cls, mode: str, message: str, uncensored: bool) -> str:
@@ -302,7 +314,7 @@ class SemanticCache:
     @classmethod
     async def get(cls, mode: str, message: str, uncensored: bool) -> Optional[str]:
         key = cls._make_key(mode, message, uncensored)
-        async with cls._lock:
+        async with _get_async_lock("semantic_cache"):
             if key in cls._store:
                 cls._store.move_to_end(key)
                 logger.debug(f"[CACHE] HIT — {key[:16]}...")
@@ -312,7 +324,7 @@ class SemanticCache:
     @classmethod
     async def set(cls, mode: str, message: str, uncensored: bool, response: str):
         key = cls._make_key(mode, message, uncensored)
-        async with cls._lock:
+        async with _get_async_lock("semantic_cache"):
             cls._store[key] = response
             cls._store.move_to_end(key)
             if len(cls._store) > cls._MAX:
@@ -328,7 +340,6 @@ class SemanticCache:
 # ==============================================================================
 class RequestDeduplicator:
     _pending: Dict[str, asyncio.Future] = {}
-    _lock    = asyncio.Lock()
 
     @classmethod
     def _key(cls, user_id: str, mode: str, last_msg: str) -> str:
@@ -340,7 +351,7 @@ class RequestDeduplicator:
         cls, user_id: str, mode: str, last_msg: str
     ) -> Tuple[bool, str, Optional[asyncio.Future]]:
         key = cls._key(user_id, mode, last_msg)
-        async with cls._lock:
+        async with _get_async_lock("dedup"):
             if key in cls._pending:
                 return True, key, cls._pending[key]
             fut = asyncio.get_running_loop().create_future()
@@ -349,14 +360,14 @@ class RequestDeduplicator:
 
     @classmethod
     async def resolve(cls, key: str, result: Any = None):
-        async with cls._lock:
+        async with _get_async_lock("dedup"):
             fut = cls._pending.pop(key, None)
             if fut and not fut.done():
                 fut.set_result(result)
 
     @classmethod
     async def reject(cls, key: str, exc: Exception):
-        async with cls._lock:
+        async with _get_async_lock("dedup"):
             fut = cls._pending.pop(key, None)
             if fut and not fut.done():
                 fut.set_exception(exc)
@@ -671,7 +682,6 @@ security = HTTPBearer()
 _AUTH_CACHE: OrderedDict = OrderedDict()
 _AUTH_CACHE_TTL_SEC = 900.0
 _AUTH_CACHE_MAX = 500
-_AUTH_CACHE_LOCK = asyncio.Lock()
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -679,7 +689,7 @@ async def get_current_user(
 ) -> dict:
     token = credentials.credentials
     now_m = time.monotonic()
-    async with _AUTH_CACHE_LOCK:
+    async with _get_async_lock("auth_cache"):
         cached = _AUTH_CACHE.get(token)
         if cached:
             user_data, exp = cached
@@ -698,7 +708,7 @@ async def get_current_user(
             "id": res.user.id,
             "email": res.user.email,
         }
-        async with _AUTH_CACHE_LOCK:
+        async with _get_async_lock("auth_cache"):
             _AUTH_CACHE[token] = (user_data, now_m + _AUTH_CACHE_TTL_SEC)
             _AUTH_CACHE.move_to_end(token)
             if len(_AUTH_CACHE) > _AUTH_CACHE_MAX:
@@ -776,13 +786,56 @@ class TokenLimitManager:
             logger.error(f"[DB] Error fetching token limits for enforcement: {e}")
 
     @classmethod
+    async def record_usage_async(cls, email: str, tokens: int, mode: str = "flash"):
+        """Awaitable Supabase token deduction safe for serverless runtimes (no post-response thread freeze)."""
+        if email in ("guest", "mk074377@gmail.com") or tokens <= 0:
+            return
+
+        final_tokens = tokens
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json",
+            "Prefer": "return=minimal",
+        }
+        try:
+            client = await NetworkManager.get_client()
+            res = await client.get(
+                f"{SUPABASE_URL}/rest/v1/zyrova_users?email=eq.{urllib.parse.quote(email)}&select=tokens_left",
+                headers=headers,
+                timeout=6.0,
+            )
+            if res.status_code == 200 and res.json():
+                current = res.json()[0].get("tokens_left")
+                if current is not None:
+                    new_tokens = max(0, current - final_tokens)
+                    await client.patch(
+                        f"{SUPABASE_URL}/rest/v1/zyrova_users?email=eq.{urllib.parse.quote(email)}",
+                        headers=headers,
+                        json={"tokens_left": new_tokens},
+                        timeout=6.0,
+                    )
+            await client.post(
+                f"{SUPABASE_URL}/rest/v1/zyrova_token_usage",
+                headers=headers,
+                json={
+                    "email": email,
+                    "tokens": final_tokens,
+                    "created_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+                },
+                timeout=6.0,
+            )
+        except Exception as e:
+            logger.error(f"[DB] Error updating Supabase tokens: {e}")
+
+    @classmethod
     def record_usage(cls, email: str, tokens: int, mode: str = "flash"):
         if email in ("guest", "mk074377@gmail.com") or tokens <= 0:
             return
 
         final_tokens = tokens
 
-        # Fire-and-forget Supabase update
+        # Fire-and-forget Supabase update for persistent ASGI callers
         def _update_db():
             try:
                 headers = {
@@ -822,10 +875,12 @@ class TokenLimitManager:
 
 class NetworkManager:
     _client: Optional[httpx.AsyncClient] = None
+    _client_loop = None
 
     @classmethod
     async def get_client(cls) -> httpx.AsyncClient:
-        if cls._client is None or cls._client.is_closed:
+        cur_loop = asyncio.get_running_loop()
+        if cls._client is None or cls._client.is_closed or cls._client_loop is not cur_loop:
             cls._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=15.0, read=60.0, write=20.0, pool=15.0),
                 limits=httpx.Limits(
@@ -835,8 +890,17 @@ class NetworkManager:
                 follow_redirects=True,
                 verify=False,
             )
+            cls._client_loop = cur_loop
             logger.info("[NET] AsyncClient created: max_connections=200, keepalive=40")
         return cls._client
+
+    @classmethod
+    async def close_client(cls):
+        cur_loop = asyncio.get_running_loop()
+        if cls._client and not cls._client.is_closed and cls._client_loop is cur_loop:
+            await cls._client.aclose()
+            cls._client = None
+            cls._client_loop = None
 
 # ==============================================================================
 # SECTION 14: ELITE COMPUTE MATRICES  [FIX-2 + FIX-3: exact spec + GLM-5.1]
@@ -3944,18 +4008,22 @@ async def lifespan(_app: FastAPI):
                 logger.debug(f"[HEARTBEAT] Outer loop exception: {type(e).__name__}")
             await asyncio.sleep(180)
 
-    heartbeat_task = asyncio.create_task(keep_nvidia_warm())
-    logger.info("✅ Nvidia NIM Heartbeat task started (Nemotron Ultra + Nano).")
+    heartbeat_task = None
+    if not IS_SERVERLESS:
+        heartbeat_task = asyncio.create_task(keep_nvidia_warm())
+        logger.info("✅ Nvidia NIM Heartbeat task started (Nemotron Ultra + Nano).")
+    else:
+        logger.info("☁️ Running in serverless mode (heartbeat background loop disabled).")
     try:
         yield
     finally:
-        heartbeat_task.cancel()
-        try:
-            await heartbeat_task
-        except asyncio.CancelledError:
-            pass
-        if NetworkManager._client and not NetworkManager._client.is_closed:
-            await NetworkManager._client.aclose()
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+        await NetworkManager.close_client()
         await WebTools.close_sandbox_browser()
         logger.info("⛔ Astra OS v22.1 — graceful shutdown complete.")
 
@@ -4101,6 +4169,7 @@ async def health():
     return {
         "status":         "Astra OS v22.1 Titan Omega Prime Supreme+ — ONLINE",
         "version":        "22.1.0-SUPREME-PLUS",
+        "runtime":        "vercel-serverless" if IS_SERVERLESS else "asgi-persistent",
         "uptime_seconds": round(time.monotonic() - _BOOT_MONOTONIC, 1),
         "timestamp":      datetime.now(timezone.utc).isoformat(),
         "rps":            round(RateLimitShield.get_rps(), 2),
@@ -4528,7 +4597,7 @@ async def save_message(
         engine = b.get("engine", "flash")
         
         if user_email and tokens_used > 0:
-            TokenLimitManager.record_usage(user_email, tokens_used, engine)
+            await TokenLimitManager.record_usage_async(user_email, tokens_used, engine)
 
         return {"ok": True}
     except HTTPException:
@@ -4741,7 +4810,7 @@ async def cache_flush(admin_key: str):
     ).hexdigest()[:32]
     if admin_key != expected:
         raise HTTPException(status_code=403, detail="Invalid admin key")
-    async with SemanticCache._lock:
+    async with _get_async_lock("semantic_cache"):
         count = len(SemanticCache._store)
         SemanticCache._store.clear()
     logger.info(f"[CACHE] Flushed {count} entries.")
