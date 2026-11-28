@@ -71,3 +71,14 @@ npx next typegen && ./node_modules/.bin/tsc --noEmit && npm run lint && npm run 
 
 ## Database Setup
 Run [`backend/supabase_migration.sql`](./backend/supabase_migration.sql) in the Supabase SQL Editor to provision `zyrova_users`, `zyrova_chats`, `zyrova_messages`, `zyrova_token_usage`, and `zyrova_presence`.
+
+---
+
+## Live Production Deployments (Vercel)
+
+- **Frontend (`astra-ai`)**: https://astra-ai-sandy-two.vercel.app
+- **Backend (`astra-ai-backend`)**: https://astra-ai-backend-navy.vercel.app (`/health`, `/v1/models`, `/v1/chat/streaming`, `/v1/chat/completions`)
+- **Legacy Rollback Backups**:
+  - Frontend backup: https://astra-frontend-backup.vercel.app
+  - Backend backup: `https://astra-backend-api-prtx.onrender.com`
+  - Git revert tag/branch: `backup-pre-vercel` (`backup/pre-vercel-backend`)
